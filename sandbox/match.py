@@ -19,9 +19,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -42,6 +44,9 @@ CONTAINER_TMPFS_SIZE = os.environ.get("BOT_TMPFS",  "20m")
 # Per-match rolling action log exposed to bots in state["match_action_log"].
 # Lets bots build cross-hand opponent models within a match.
 MATCH_LOG_MAX_ENTRIES = 200
+
+# How many recent stderr lines to keep per bot (for error reporting).
+STDERR_MAX_LINES = 200
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +105,8 @@ class BotProcess:
         self.bot_path = bot_path
         self.errors   = []
         self._cleanup_dir = None
+        self._stderr_buf = deque(maxlen=STDERR_MAX_LINES)
+        self._stderr_thread = None
 
         try:
             self._mount_src, self._cleanup_dir = _prepare_bot_mount(bot_path)
@@ -109,6 +116,23 @@ class BotProcess:
             return
 
         self._proc = self._start()
+
+        # Drain stderr continuously on a background thread. Without this the
+        # OS pipe buffer (~64 KB) fills up — the runner writes a traceback
+        # per bot exception, so a bot that errors every action would block
+        # on its next stderr write and deadlock the entire match.
+        if self._proc is not None and self._proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr, daemon=True
+            )
+            self._stderr_thread.start()
+
+    def _drain_stderr(self):
+        try:
+            for line in self._proc.stderr:
+                self._stderr_buf.append(line.rstrip("\n"))
+        except Exception:
+            pass  # pipe closed on shutdown — nothing to do
 
     def _start(self):
         container_bot_py = "/bot/bot.py"
@@ -189,14 +213,8 @@ class BotProcess:
             self.errors.append("warmup_failed: " + str(e))
 
     def stderr_lines(self):
-        lines = []
-        if self._proc is None:
-            return lines
-        try:
-            self._proc.stderr.flush()
-        except Exception:
-            pass
-        return lines
+        """Most recent stderr output from the bot process (bounded)."""
+        return list(self._stderr_buf)
 
     def stop(self):
         if self._proc is not None:
@@ -208,6 +226,8 @@ class BotProcess:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
         if self._cleanup_dir and os.path.isdir(self._cleanup_dir):
             shutil.rmtree(self._cleanup_dir, ignore_errors=True)
 
@@ -279,6 +299,7 @@ def run_match(match_id, bot_paths, n_hands=400, verbose=False, seed=None):
         "final_stacks": stacks,
         "chip_delta":   {bid: stacks[bid] - STARTING_STACK for bid in bot_ids},
         "bot_errors":   {bid: procs[bid].errors for bid in bot_ids},
+        "bot_stderr":   {bid: procs[bid].stderr_lines() for bid in bot_ids},
         "hands":        hand_log,
     }
 
