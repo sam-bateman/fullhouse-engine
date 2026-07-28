@@ -13,7 +13,10 @@ is that Python can't actually kill a thread mid-execution — so a bot stuck
 in a tight C-extension loop will continue computing in the background
 until it finishes or the container is OOM-killed. We handle that case by
 emitting fold immediately on timeout and moving on; the stuck thread is
-daemon-flagged so it dies with the process.
+daemon-flagged so it dies with the process. We never run two decide()
+calls concurrently, though: if the timed-out call is still running when
+the next request arrives, we fold that request too ("busy") instead of
+racing two calls against the bot's module globals.
 """
 
 import sys
@@ -42,7 +45,20 @@ def emit(obj: dict):
 
 
 class _BotTimeout(Exception):
-    pass
+    """Raised when decide() misses its deadline. Carries the still-running
+    worker thread so the caller can make sure it has finished before the
+    next decide() call — two concurrent calls would race on the bot's
+    module globals (opponent models, caches, etc.)."""
+
+    def __init__(self, thread=None):
+        super().__init__()
+        self.thread = thread
+
+
+class _BotBusy(Exception):
+    """Raised when a previous timed-out decide() is *still* running when the
+    next request arrives. We fold without invoking decide() again rather
+    than run two calls concurrently."""
 
 
 def _call_with_timeout(fn, arg, timeout_s):
@@ -64,8 +80,9 @@ def _call_with_timeout(fn, arg, timeout_s):
     t.start()
     if not done.wait(timeout_s):
         # Thread may keep running (Python can't preempt) but we move on.
-        # daemon=True ensures it dies with the process.
-        raise _BotTimeout()
+        # daemon=True ensures it dies with the process. The caller must
+        # not start another decide() until this thread has finished.
+        raise _BotTimeout(thread=t)
     if box["error"] is not None:
         raise box["error"]
     return box["value"]
@@ -80,6 +97,11 @@ def main():
         for _ in sys.stdin:
             emit({"action": "fold", "error": "load_failed"})
         return
+
+    # Worker thread from the most recent timed-out decide(), if it hasn't
+    # finished yet. We refuse to overlap decide() calls: bots keep state in
+    # module globals, and two concurrent calls silently corrupt it.
+    stale_thread = None
 
     for line in sys.stdin:
         line = line.strip()
@@ -100,6 +122,14 @@ def main():
         budget = WARMUP_TIMEOUT if is_warmup else TIMEOUT
 
         try:
+            if stale_thread is not None:
+                # Give the stale call a short grace period to wrap up, then
+                # fold this action rather than start a concurrent decide().
+                stale_thread.join(0.1)
+                if stale_thread.is_alive():
+                    raise _BotBusy()
+                stale_thread = None
+
             action = _call_with_timeout(bot.decide, state, budget)
             if is_warmup:
                 emit({"ok": True})
@@ -107,7 +137,15 @@ def main():
             if not isinstance(action, dict) or "action" not in action:
                 raise ValueError("decide() must return dict with 'action' key")
             emit(action)
-        except _BotTimeout:
+        except _BotBusy:
+            if is_warmup:
+                sys.stderr.write("[runner] WARMUP SKIPPED (previous call still running)\n")
+                emit({"ok": False, "error": "busy"})
+                continue
+            sys.stderr.write("[runner] BUSY (previous timed-out call still running)\n")
+            emit({"action": "fold", "error": "busy"})
+        except _BotTimeout as e:
+            stale_thread = e.thread
             if is_warmup:
                 sys.stderr.write("[runner] WARMUP TIMEOUT\n")
                 emit({"ok": False, "error": "warmup_timeout"})
